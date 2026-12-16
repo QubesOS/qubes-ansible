@@ -23,7 +23,11 @@ from ansible.plugins.strategy.linear import (
     StrategyModule as LinearStrategyModule,
 )
 from ansible_collections.qubesos.security.plugins.strategy.qubes_proxy import (
+    DISPVM_NAME_MAXLEN,
     QubesPlayExecutor,
+)
+from tests.qubes.ansible_test_utils import (
+    run_module_qubesos_core_qube_main as run_module,
 )
 
 from unittest.mock import Mock
@@ -278,6 +282,45 @@ def test_proxy_with_target_appvm(run_playbook, vm):
     assert (
         "Could not match supplied host pattern" not in result.stderr
     ), result.stderr
+
+
+def test_proxy_ignores_existing_qube_named_as_mgmt_dispvm(
+    run_playbook, vm, request
+):
+    # A qube that only has the management disposable's name must not run
+    # the play: the proxy creates its own disposable for each run.
+    name = f"disp-mgmt-{vm.name}"[:DISPVM_NAME_MAXLEN]
+    assert run_module({"state": "present", "name": name})["created"]
+    request.node.mark_vm_created(name)
+
+    playbook = [{"hosts": vm.name, "tasks": [{"debug": {"msg": "foo"}}]}]
+    inventory = {"appvms": [[vm.name]]}
+
+    result = run_playbook(playbook, inventory=inventory)
+    assert result.returncode == 0, result.stderr
+    assert "QUBESOS [disp-mgmt-" in result.stdout, result.stdout
+    assert f"QUBESOS [{name}:" not in result.stdout, result.stdout
+
+
+def test_executor_stops_mgmt_dispvm_when_policy_setup_fails(monkeypatch):
+    host = Mock()
+    host.name = "work"
+    iterator = Mock()
+    iterator._play.hosts = [host]
+    executor = QubesPlayExecutor(iterator, Mock(), {})
+    executor.app = Mock()
+    dispvm = Mock()
+    remove_policies = Mock()
+    monkeypatch.setattr(executor, "_start_mgmt_disp_vm", lambda: dispvm)
+    monkeypatch.setattr(
+        executor, "_add_rpc_policies", Mock(side_effect=RuntimeError)
+    )
+    monkeypatch.setattr(executor, "_remove_rpc_policies", remove_policies)
+
+    with pytest.raises(RuntimeError):
+        executor.run()
+    dispvm.kill.assert_called_once_with()
+    remove_policies.assert_not_called()
 
 
 def test_proxy_with_variables(run_playbook, vm):
