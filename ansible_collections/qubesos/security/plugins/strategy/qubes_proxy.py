@@ -15,9 +15,11 @@
 #
 # SPDX-License-Identifier: GPL-3.0-or-later
 
+import contextlib
 import multiprocessing
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import tarfile
@@ -158,8 +160,6 @@ class QubesPlayExecutor:
         self.variable_manager = iterator._variable_manager
         self.vault_secrets = vault_secrets
 
-        self._dispvm_initially_running = False
-
         if hasattr(self.host.name, "_strip_unsafe"):
             self.host_name = self.host.name._strip_unsafe()
         else:
@@ -169,10 +169,6 @@ class QubesPlayExecutor:
         )
         self.vars_plugin = VarsModule()
         self.vm = None
-
-    @property
-    def dispvm_mgmt_name(self):
-        return f"disp-mgmt-{self.host_name}"[:DISPVM_NAME_MAXLEN]
 
     @property
     def tar_file_path(self):
@@ -446,25 +442,25 @@ class QubesPlayExecutor:
         )
 
     def _start_mgmt_disp_vm(self):
-        self.vvv(f"Lookup for dispvm_mgmt {self.dispvm_mgmt_name}")
-        dispvm = self.app.domains.get(self.dispvm_mgmt_name)
-        self.vvv(f"Found dispvm: {dispvm}")
-        if dispvm is None:
-            self.vvv(f"Creating dispvm {self.dispvm_mgmt_name}")
-            dispvm = self.app.add_new_vm(
-                "DispVM",
-                template=self.vm.management_dispvm,
-                label=self.vm.management_dispvm.label,
-                name=self.dispvm_mgmt_name,
-            )
-            dispvm.features["internal"] = True
-            dispvm.features["gui"] = False
-            dispvm.netvm = None
-            dispvm.auto_cleanup = True
-        self.vvv(f"Dispvm <{dispvm.name}> was running: {dispvm.is_running()}")
-        self._dispvm_initially_running = dispvm.is_running()
-        if not dispvm.is_running():
-            dispvm.start()
+        # Always create a new DispVM: an existing qube with the same name
+        # may not be ours. qubesd refuses a name that is taken, and the
+        # random suffix makes that unlikely.
+        suffix = secrets.token_hex(4)
+        prefix = f"disp-mgmt-{self.host_name}"
+        prefix = prefix[: DISPVM_NAME_MAXLEN - len(suffix) - 1].rstrip("-")
+        name = f"{prefix}-{suffix}"
+        self.vvv(f"Creating dispvm {name}")
+        dispvm = self.app.add_new_vm(
+            "DispVM",
+            template=self.vm.management_dispvm,
+            label=self.vm.management_dispvm.label,
+            name=name,
+        )
+        dispvm.features["internal"] = True
+        dispvm.features["gui"] = False
+        dispvm.netvm = None
+        dispvm.auto_cleanup = True
+        dispvm.start()
         return dispvm
 
     def run(self):
@@ -475,12 +471,19 @@ class QubesPlayExecutor:
             raise KeyError(f"Host {self.host.name} not found")
         self.vvv(f"Found VM {self.vm}")
 
-        dispvm = self._start_mgmt_disp_vm()
+        with contextlib.ExitStack() as cleanup:
+            dispvm = self._start_mgmt_disp_vm()
+            cleanup.callback(dispvm.kill)
+            cleanup.callback(self.vvv, f"Stopping {dispvm.name}")
 
-        self._add_rpc_policies(dispvm.name)
-        self.temp_dir.mkdir(mode=0o700)
+            self._add_rpc_policies(dispvm.name)
+            cleanup.callback(self._remove_rpc_policies, dispvm.name)
 
-        try:
+            self.temp_dir.mkdir(mode=0o700)
+            cleanup.callback(shutil.rmtree, self.temp_dir)
+            # the tar may contain vault secrets, do not leave it behind
+            cleanup.callback(self.tar_file_path.unlink, missing_ok=True)
+
             self._add_play(self.play)
             self._add_roles(self.play)
             self._add_host_vars()
@@ -537,18 +540,9 @@ class QubesPlayExecutor:
                 p.returncode,
                 stdout,
                 stderr,
-                self.dispvm_mgmt_name,
+                dispvm.name,
                 self.play.name,
             )
-
-        finally:
-            self._remove_rpc_policies(dispvm.name)
-            shutil.rmtree(self.temp_dir)
-            # the tar may contain vault secrets, do not leave it behind
-            self.tar_file_path.unlink(missing_ok=True)
-            if not self._dispvm_initially_running:
-                self.vvv(f"Stopping {dispvm.name}")
-                dispvm.kill()
 
     def _verbose(self, msg: str, level: int):
         getattr(display, "v" * level)(f"<{self.host_name}> {msg}")
