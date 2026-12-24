@@ -15,11 +15,13 @@
 #
 # SPDX-License-Identifier: GPL-3.0-or-later
 
+import contextlib
 import multiprocessing
 import os
 import re
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import traceback
@@ -159,6 +161,7 @@ class QubesPlayExecutor:
         self.vault_secrets = vault_secrets
 
         self._dispvm_initially_running = False
+        self.output_prefix = ""
 
         if hasattr(self.host.name, "_strip_unsafe"):
             self.host_name = self.host.name._strip_unsafe()
@@ -467,6 +470,11 @@ class QubesPlayExecutor:
             dispvm.start()
         return dispvm
 
+    def _show(self, text, color):
+        for line in text.splitlines():
+            display.display(self.output_prefix + line, color)
+        sys.stdout.flush()
+
     def run(self):
         """Runs the given play on the mgmt dispvm of the host"""
         self.vvv(f"Running play {self.play}")
@@ -507,7 +515,6 @@ class QubesPlayExecutor:
                 )
 
             self.vvv(f"Running qubes.AnsibleVM on {self.vm}")
-            p = dispvm.run_service("qubes.AnsibleVM")
             rpc_args = (
                 tar_file_path.name
                 + "\n"
@@ -517,29 +524,39 @@ class QubesPlayExecutor:
                 + "\n"
             ).encode()
             self.vvvv(f"RPC args: {rpc_args}")
-            untrusted_stdout, untrusted_stderr = p.communicate(rpc_args)
-            self.vvvv(f"stdout: {untrusted_stdout}")
-            self.vvvv(f"stderr: {untrusted_stderr}")
+            display.banner(
+                f"QUBESOS [{self.dispvm_mgmt_name}: PLAY {self.play.name}]"
+            )
+            got_output = False
+            with tempfile.TemporaryFile() as untrusted_stderr:
+                p = dispvm.run_service(
+                    "qubes.AnsibleVM", stderr=untrusted_stderr
+                )
+                with contextlib.suppress(BrokenPipeError), p.stdin:
+                    p.stdin.write(rpc_args)
+                for untrusted_line in p.stdout:
+                    got_output = True
+                    self.vvvv(f"stdout: {untrusted_line}")
+                    line = filter_control_chars(untrusted_line).decode("utf-8")
+                    self._show(line, "bright blue")
+                p.wait()
+                untrusted_stderr.seek(0)
+                stderr = filter_control_chars(untrusted_stderr.read())
+                stderr = stderr.decode("utf-8")
             self.vvvv(f"return code: {p.returncode}")
 
-            stdout = filter_control_chars(untrusted_stdout).decode("utf-8")
-            stderr = filter_control_chars(untrusted_stderr).decode("utf-8")
-
-            if p.returncode != 0 and not stdout and not stderr:
+            if p.returncode != 0 and not got_output and not stderr:
                 stderr = (
                     f"qubes.AnsibleVM exited with code {p.returncode} and produced no output.\n"
                     f"The service may not be installed in the template of {dispvm.name}.\n"
                     f"Ensure qubes-ansible-vm is installed in that template and the VM was restarted."
                 )
 
-            return (
-                self.host,
-                p.returncode,
-                stdout,
-                stderr,
-                self.dispvm_mgmt_name,
-                self.play.name,
-            )
+            if p.returncode != 0:
+                self._show(f"Exit code: {p.returncode}", "red")
+            self._show(stderr, "red")
+
+            return self.host, p.returncode
 
         finally:
             self._remove_rpc_policies(dispvm.name)
@@ -599,14 +616,7 @@ class StrategyModule(LinearStrategyModule):
         )
 
     def collect_result(self, result_tuple):
-        host, retcode, stdout, stderr, dispvm, play_name = result_tuple
-        display.banner(f"QUBESOS [{dispvm}: PLAY {play_name}]")
-        if retcode != 0:
-            display.display(f"Exit code: {retcode}", "red")
-        if stderr:
-            display.display(str(stderr), "red")
-        if stdout:
-            display.display(str(stdout), "bright blue")
+        host, retcode = result_tuple
         self.qubes_results[host] = retcode
 
     def proxy_run(self, iterator, play_context):
@@ -672,6 +682,11 @@ class StrategyModule(LinearStrategyModule):
             QUBES_PLAY_EXECUTORS[host.name] = QubesPlayExecutor(
                 new_iterator, play_context, vault_secrets_to_pass
             )
+
+        # With several hosts, tell which one each line comes from
+        if len(QUBES_PLAY_EXECUTORS) > 1:
+            for name, executor in QUBES_PLAY_EXECUTORS.items():
+                executor.output_prefix = f"[{name}] "
 
         # Now that everything is ready, run the executor for each host using multiprocessing
         pool = multiprocessing.get_context("fork").Pool(self._tqm._forks)
