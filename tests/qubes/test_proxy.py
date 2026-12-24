@@ -22,6 +22,7 @@ from ansible import context
 from ansible.plugins.strategy.linear import (
     StrategyModule as LinearStrategyModule,
 )
+from ansible_collections.qubesos.security.plugins.strategy import qubes_proxy
 from ansible_collections.qubesos.security.plugins.strategy.qubes_proxy import (
     QubesPlayExecutor,
 )
@@ -690,14 +691,7 @@ def test_executor_loader_comes_from_variable_manager(monkeypatch, vm):
             assert self.variable_manager._loader == loader
             assert self.variable_manager._loader._vault.secrets == ["abc"]
 
-            return (
-                self.host,
-                0,
-                "",
-                "",
-                "",
-                "",
-            )
+            return self.host, 0
 
     monkeypatch.setattr(
         strategy_module, "QubesPlayExecutor", MockedQubesPlayExecutor
@@ -773,3 +767,77 @@ def test_proxy_with_vault_variable(run_playbook, vm, tmp_path):
     assert (
         "Could not match supplied host pattern" not in result.stderr
     ), result.stderr
+
+
+@pytest.fixture
+def executor(monkeypatch):
+    """An executor for the host "work" that runs shell scripts as services"""
+    monkeypatch.setattr(qubes_proxy.qubesadmin, "Qubes", Mock())
+    iterator = Mock()
+    iterator._play.hosts = [Mock()]
+    iterator._play.hosts[0].name = "work"
+    iterator._play.name = "Simple Play"
+    executor = QubesPlayExecutor(iterator, Mock(), {})
+    for method in (
+        "_add_play",
+        "_add_roles",
+        "_add_host_vars",
+        "_add_inventory",
+        "_add_rpc_policies",
+        "_remove_rpc_policies",
+    ):
+        monkeypatch.setattr(executor, method, Mock())
+    monkeypatch.setattr(executor, "_build_ansible_args", list)
+
+    def run_service(name, localcmd=None, **kwargs):
+        script = executor.script if name == "qubes.AnsibleVM" else "true"
+        pipes = {"stdin": subprocess.PIPE, "stdout": subprocess.PIPE}
+        return subprocess.Popen(["sh", "-c", script], **{**pipes, **kwargs})
+
+    dispvm = Mock(run_service=run_service)
+    monkeypatch.setattr(executor, "_start_mgmt_disp_vm", lambda: dispvm)
+    return executor
+
+
+def test_output_is_shown_before_the_play_ends(executor, monkeypatch, tmp_path):
+    """The service only succeeds if its first line is shown while it runs."""
+    shown = tmp_path / "first"
+    monkeypatch.setattr(
+        qubes_proxy.display,
+        "display",
+        lambda line, *_, **__: line == "first" and shown.touch(),
+    )
+    executor.script = (
+        f"echo first; for i in $(seq 100); do [ -e {shown} ] && exit 0; "
+        "sleep 0.1; done; exit 1"
+    )
+    assert executor.run() == (executor.host, 0)
+
+
+def test_output_is_filtered_and_prefixed(executor, monkeypatch):
+    """Every line is filtered and prefixed, and errors come last, in red."""
+    lines = []
+    monkeypatch.setattr(
+        qubes_proxy.display, "display", lambda *args, **_: lines.append(args)
+    )
+    executor.output_prefix = "[work] "
+    executor.script = (
+        r"echo oops >&2; printf '\033[0;31mred\033[0m\n\n\033[2Jend'; exit 3"
+    )
+    assert executor.run() == (executor.host, 3)
+    assert lines[-5:] == [
+        ("[work] \x1b[0;31mred\x1b[0m", "bright blue"),
+        ("[work] ", "bright blue"),
+        ("[work] _[2Jend", "bright blue"),
+        ("[work] Exit code: 3", "red"),
+        ("[work] oops", "red"),
+    ]
+
+
+def test_service_without_output_is_explained(executor, capsys):
+    """A service that fails without reading its input gets an explanation."""
+    executor.script = "exec 0<&-; exit 126"
+    assert executor.run() == (executor.host, 126)
+    assert (
+        "exited with code 126 and produced no output" in capsys.readouterr().out
+    )

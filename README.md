@@ -167,6 +167,7 @@ limitations:
 * **Disposables output is not parsed**:
   * Play recap will reflect the number of plays ran for each host instead of the number of tasks
   * Only plain text output is supported
+  * When a play targets several qubes, each line starts with the name of its qube, like `[work]`
 
 ## Management VM (advanced)
 
