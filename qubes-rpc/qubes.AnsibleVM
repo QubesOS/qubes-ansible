@@ -23,4 +23,4 @@ tar -C "$temp_dir" -xf "$tar_file_path" || exit 1
 
 cd "$temp_dir" || exit 1
 
-ANSIBLE_FORCE_COLOR=True ansible-playbook -i "inventory" "${ansible_args[@]}" "playbook.yaml"
+ANSIBLE_FORCE_COLOR=True PYTHONUNBUFFERED=1 ansible-playbook -i "inventory" "${ansible_args[@]}" "playbook.yaml"
